@@ -1,4 +1,21 @@
 {
   "schema": 1,
-  "articles": []
+  "articles": [
+    {
+      "id": "1587649147811659867",
+      "category": "news",
+      "title": "Chào mừng đến TrueMeow SMP",
+      "summary": "Máy chủ đang mở thử nghiệm. Hẹn gặp bạn trong game!",
+      "body": "Máy chủ đang mở thử nghiệm. Hẹn gặp bạn trong game!",
+      "published_at": "2026-12-30T01:50:53+00:00"
+    },
+    {
+      "id": "1587647100085338305",
+      "category": "news",
+      "title": "Chào mừng đến TrueMeow SMP",
+      "summary": "Máy chủ đang mở thử nghiệm. Hẹn gặp bạn trong game!",
+      "body": "Máy chủ đang mở thử nghiệm. Hẹn gặp bạn trong game!",
+      "published_at": "2026-12-30T01:42:45+00:00"
+    }
+  ]
 }

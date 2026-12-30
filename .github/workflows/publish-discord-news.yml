@@ -2,6 +2,11 @@ name: Publish Discord news
 
 on:
   workflow_dispatch:
+    inputs:
+      image_post_id:
+        description: Discord message ID whose attachment may be published
+        type: string
+        required: false
   schedule:
     - cron: '17,47 * * * *'
 
@@ -21,6 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Read approved Discord announcements
         env:
+          NEWS_IMAGE_POST_ID: ${{ inputs.image_post_id }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           NEWS_CHANNEL_ID: ${{ vars.NEWS_CHANNEL_ID }}
           NOTICE_CHANNEL_ID: ${{ vars.NOTICE_CHANNEL_ID }}
@@ -31,6 +37,7 @@ jobs:
       - name: Publish the new feed
         run: |
           git add -- launcher-data/news.json
+          if [ -d launcher-data/news-images ]; then git add -- launcher-data/news-images; fi
           if git diff --cached --quiet; then exit 0; fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update public launcher news'
           git push

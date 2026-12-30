@@ -8,6 +8,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 API = "https://discord.com/api/v10"
 CHANNELS = {
@@ -20,6 +21,8 @@ CHANNELS = {
 ID = re.compile(r"[0-9]{16,20}")
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_FEED = 256 * 1024
+MAX_IMAGE = 3 * 1024 * 1024
+IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -88,16 +91,91 @@ def article(message, category):
     }
 
 
-def collect(channels, fetch):
+def attachment_image(message):
+    for attachment in message.get("attachments") or []:
+        if not isinstance(attachment, dict):
+            continue
+        content_type = attachment.get("content_type")
+        extension = IMAGE_TYPES.get(content_type)
+        key = str(attachment.get("id", ""))
+        size = attachment.get("size")
+        dimensions = (attachment.get("width"), attachment.get("height"))
+        url = attachment.get("url")
+        if (not extension or not ID.fullmatch(key) or type(size) is not int
+                or not 0 < size <= MAX_IMAGE or not isinstance(url, str)
+                or not all(type(d) is int and 0 < d <= 4096 for d in dimensions)):
+            continue
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if parts.scheme != "https" or parts.netloc != "cdn.discordapp.com":
+            continue
+        if not re.fullmatch(rf"/attachments/[0-9]{{16,20}}/{key}/[^/]+", parts.path):
+            continue
+        return url, extension, key, size
+    return None
+
+
+def image_matches(data, extension):
+    return {
+        "png": data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "jpg": data.startswith(b"\xff\xd8\xff"),
+        "webp": data[:4] == b"RIFF" and data[8:12] == b"WEBP",
+    }.get(extension, False)
+
+
+def fetch_image(url, extension, size):
+    # Signed attachment URLs stay inside this worker. Do not log or publish them.
+    request = urllib.request.Request(url, headers={"User-Agent": "TrueMeowLauncherNews/1"})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=12) as response:
+            data = response.read(MAX_IMAGE + 1)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    return data if len(data) == size and image_matches(data, extension) else None
+
+
+def publish_image(path, image, download=fetch_image):
+    url, extension, _, size = image
+    if path.is_file() and path.stat().st_size == size:
+        with path.open("rb") as file:
+            if image_matches(file.read(12), extension):
+                return True
+    data = download(url, extension, size)
+    if data is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_bytes(data)
+    temp.replace(path)
+    return True
+
+
+def collect(channels, fetch, image_dir=None, download=fetch_image, image_post_id="", existing_images=None):
     articles = {}
     for channel, category in channels.items():
         for message in fetch(channel):
             item = article(message, category)
             if item:
-                articles[item["id"]] = item
-    return {"schema": 1, "articles": sorted(
-        articles.values(), key=lambda item: (item["published_at"], item["id"]), reverse=True
-    )[:32]}
+                articles[item["id"]] = (item, attachment_image(message))
+    newest = sorted(articles.values(), key=lambda row: (row[0]["published_at"], row[0]["id"]), reverse=True)[:32]
+    existing_images = existing_images or {}
+    result = []
+    for item, image in newest:
+        if image is not None and image_dir is not None:
+            _, extension, key, _ = image
+            filename = f"{item['id']}-{key}.{extension}"
+            image_path = f"news-images/{filename}"
+            if item["id"] == image_post_id or existing_images.get(item["id"]) == image_path:
+                if publish_image(image_dir / filename, image, download):
+                    item["image"] = image_path
+                else:
+                    print(f"Image unavailable for post {item['id']}; keeping text only", file=sys.stderr)
+        result.append(item)
+    if image_post_id and not any(item["id"] == image_post_id and item.get("image") for item in result):
+        raise RuntimeError(f"No supported attachment was published for post {image_post_id}")
+    return {"schema": 1, "articles": result}
 
 
 def main():
@@ -114,8 +192,14 @@ def main():
         channels[channel] = category
     if not channels:
         raise RuntimeError("Configure at least one channel ID")
-    feed = collect(channels, lambda channel: messages(channel, token))
     path = ROOT / "launcher-data" / "news.json"
+    image_post_id = os.environ.get("NEWS_IMAGE_POST_ID", "").strip()
+    if image_post_id and not ID.fullmatch(image_post_id):
+        raise RuntimeError("Invalid Discord message ID for image publication")
+    previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"articles": []}
+    existing_images = {item["id"]: item["image"] for item in previous["articles"] if "image" in item}
+    feed = collect(channels, lambda channel: messages(channel, token), path.parent / "news-images",
+                   image_post_id=image_post_id, existing_images=existing_images)
     path.parent.mkdir(parents=True, exist_ok=True)
     output = json.dumps(feed, ensure_ascii=False, indent=2) + "\n"
     if len(output.encode("utf-8")) > MAX_FEED:

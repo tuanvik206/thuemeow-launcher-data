@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import http.client
 import os
 from pathlib import Path
 import re
@@ -100,20 +101,24 @@ def attachment_image(message):
         key = str(attachment.get("id", ""))
         size = attachment.get("size")
         dimensions = (attachment.get("width"), attachment.get("height"))
-        url = attachment.get("url")
         if (not extension or not ID.fullmatch(key) or type(size) is not int
-                or not 0 < size <= MAX_IMAGE or not isinstance(url, str)
+                or not 0 < size <= MAX_IMAGE
                 or not all(type(d) is int and 0 < d <= 4096 for d in dimensions)):
             continue
-        try:
-            parts = urlsplit(url)
-        except ValueError:
-            continue
-        if parts.scheme != "https" or parts.netloc != "cdn.discordapp.com":
-            continue
-        if not re.fullmatch(rf"/attachments/[0-9]{{16,20}}/{key}/[^/]+", parts.path):
-            continue
-        return url, extension, key, size
+        urls = []
+        for url in (attachment.get("url"), attachment.get("proxy_url")):
+            if not isinstance(url, str):
+                continue
+            try:
+                parts = urlsplit(url)
+            except ValueError:
+                continue
+            if parts.scheme != "https" or parts.netloc not in {"cdn.discordapp.com", "media.discordapp.net"}:
+                continue
+            if re.fullmatch(rf"/attachments/[0-9]{{16,20}}/{key}/[^/]+", parts.path) and url not in urls:
+                urls.append(url)
+        if urls:
+            return urls, extension, key
     return None
 
 
@@ -125,24 +130,31 @@ def image_matches(data, extension):
     }.get(extension, False)
 
 
-def fetch_image(url, extension, size):
+def fetch_image(url, extension):
     # Signed attachment URLs stay inside this worker. Do not log or publish them.
-    request = urllib.request.Request(url, headers={"User-Agent": "TrueMeowLauncherNews/1"})
+    request = urllib.request.Request(url, headers={"User-Agent": "TrueMeowLauncherNews/1", "Accept": "image/png,image/jpeg,image/webp"})
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=12) as response:
             data = response.read(MAX_IMAGE + 1)
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except urllib.error.HTTPError as error:
+        print(f"Discord image HTTP {error.code}", file=sys.stderr)
         return None
-    return data if len(data) == size and image_matches(data, extension) else None
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+        print("Unable to download Discord image", file=sys.stderr)
+        return None
+    if len(data) > MAX_IMAGE or not image_matches(data, extension):
+        print(f"Unexpected Discord image format or size for {extension} ({len(data)} bytes)", file=sys.stderr)
+        return None
+    return data
 
 
 def publish_image(path, image, download=fetch_image):
-    url, extension, _, size = image
-    if path.is_file() and path.stat().st_size == size:
+    urls, extension, _ = image
+    if path.is_file() and 0 < path.stat().st_size <= MAX_IMAGE:
         with path.open("rb") as file:
             if image_matches(file.read(12), extension):
                 return True
-    data = download(url, extension, size)
+    data = next((data for url in urls if (data := download(url, extension)) is not None), None)
     if data is None:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +176,7 @@ def collect(channels, fetch, image_dir=None, download=fetch_image, image_post_id
     result = []
     for item, image in newest:
         if image is not None and image_dir is not None:
-            _, extension, key, _ = image
+            _, extension, key = image
             filename = f"{item['id']}-{key}.{extension}"
             image_path = f"news-images/{filename}"
             if item["id"] == image_post_id or existing_images.get(item["id"]) == image_path:
